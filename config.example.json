@@ -1,0 +1,56 @@
+{
+  "bilibili": {
+    "server_url": "rtmp://live-push.bilivideo.com/live-bvc/",
+    "stream_key": "?streamname=REPLACE_ME&key=REPLACE_ME",
+    "push_url": ""
+  },
+  "paths": {
+    "streamlink": "",
+    "python": "",
+    "ffmpeg": "",
+    "player": "",
+    "player_args": "",
+    "cookie_dir": "cookies"
+  },
+  "relay": {
+    "hls_live_edge": 3,
+    "segment_threads": 4,
+    "segment_timeout": 10.0,
+    "low_latency": true,
+    "retry": true,
+    "retry_min_delay": 3,
+    "retry_max_delay": 30,
+    "allowed_video": [
+      "h264"
+    ],
+    "allowed_audio": [
+      "aac"
+    ],
+    "streamlink_verbose": false,
+    "black_placeholder": true
+  },
+  "preview": {
+    "enabled": false,
+    "auto_detect_player": true,
+    "black_on_switch": true
+  },
+  "sources": [
+    {
+      "name": "YouTube Live",
+      "url": "https://www.youtube.com/watch?v=REPLACE_ME",
+      "platform": "youtube",
+      "stream": "best",
+      "cookie_file": "",
+      "proxy": ""
+    },
+    {
+      "name": "Niconico Live",
+      "url": "https://live.nicovideo.jp/watch/lv000000000",
+      "platform": "nicovideo",
+      "stream": "best",
+      "cookie_file": "",
+      "proxy": ""
+    }
+  ],
+  "last_source": "YouTube Live"
+}

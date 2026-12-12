@@ -1,0 +1,15 @@
+config.json
+config.tmp
+cookies/*
+!cookies/README.md
+logs/
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+*.log
+.idea/
+.vscode/
+.pytest_cache/
+.ruff_cache/
