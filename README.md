@@ -2,6 +2,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+GitHub: [UVJkiNTQ/bili-relay](https://github.com/UVJkiNTQ/bili-relay) · [Releases](https://github.com/UVJkiNTQ/bili-relay/releases)
+
 把 YouTube / Niconico 的直播**不重新编码**转推到 B 站直播的桌面工具。核心链路：
 
 ```text
