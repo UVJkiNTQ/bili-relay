@@ -1,19 +1,13 @@
 from __future__ import annotations
 
-import re
 import subprocess
 import threading
 from queue import Queue
 
 from .black_media import ensure_black_media
 from .config import AppConfig, validate_push_url
-from .process import popen_kwargs, terminate
+from .process import container_args, popen_kwargs, stream_stderr, terminate
 from .streamlink_cli import ToolError, resolve_ffmpeg
-
-SECRET_QUERY = re.compile(
-    r"(key|streamname|streamid|token|sign|sig|expires)=[^&\s'\"]+",
-    re.IGNORECASE,
-)
 
 
 class BlackFillerController:
@@ -24,17 +18,13 @@ class BlackFillerController:
         self._push_url = config.bilibili.effective_url().strip()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._proc_lock = threading.Lock()
         self._process: subprocess.Popen | None = None
 
     def _emit(self, kind: str, **payload):
         payload["type"] = f"black_{kind}"
         payload["session"] = self.session_id
         self.events.put(payload)
-
-    def _redact(self, text: str) -> str:
-        if self._push_url:
-            text = text.replace(self._push_url, "<bilibili-rtmp>")
-        return SECRET_QUERY.sub(lambda match: f"{match.group(1)}=***", text)
 
     def start(self) -> bool:
         if self._thread is not None and self._thread.is_alive():
@@ -50,8 +40,12 @@ class BlackFillerController:
 
     def stop(self):
         self._stop.set()
-        process = self._process
-        self._process = None
+        self._terminate_process()
+
+    def _terminate_process(self):
+        with self._proc_lock:
+            process = self._process
+            self._process = None
         if process is not None:
             terminate(process)
 
@@ -73,12 +67,7 @@ class BlackFillerController:
         if self._stop.is_set():
             self._emit("finished")
             return
-        is_srt = self._push_url.lower().startswith("srt://")
-        container = (
-            ["-f", "mpegts"]
-            if is_srt
-            else ["-f", "flv", "-flvflags", "no_duration_filesize"]
-        )
+        container, _target_label = container_args(self._push_url)
         command = [
             ffmpeg,
             "-hide_banner",
@@ -109,30 +98,25 @@ class BlackFillerController:
             self._emit("error", message=f"启动黑屏占位失败：{error}")
             self._emit("finished")
             return
-        self._process = process
-        threading.Thread(target=self._read_stderr, args=(process,), daemon=True).start()
+        with self._proc_lock:
+            if self._stop.is_set():
+                should_abort = True
+            else:
+                self._process = process
+                should_abort = False
+        if should_abort:
+            terminate(process)
+            self._emit("status", text="idle")
+            self._emit("finished")
+            return
+        threading.Thread(
+            target=stream_stderr,
+            args=(process, lambda text: self._emit("log", line=f"[black] {text}")),
+            kwargs={"push_url": self._push_url},
+            daemon=True,
+        ).start()
         while not self._stop.is_set() and process.poll() is None:
             self._stop.wait(0.2)
-        self._process = None
-        terminate(process)
+        self._terminate_process()
         self._emit("status", text="idle")
         self._emit("finished")
-
-    def _read_stderr(self, process: subprocess.Popen):
-        stream = process.stderr
-        if stream is None:
-            return
-        while True:
-            try:
-                line = stream.readline()
-            except (OSError, ValueError):
-                break
-            if not line:
-                break
-            text = self._redact(line.decode("utf-8", errors="replace").rstrip())
-            if text:
-                self._emit("log", line=f"[black] {text}")
-        try:
-            stream.close()
-        except OSError:
-            pass

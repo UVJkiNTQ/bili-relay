@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import queue
 import threading
 import time
@@ -11,13 +12,14 @@ import urllib.request
 from dataclasses import asdict
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from typing import TextIO
 from urllib.parse import urlparse
 
 from .config import (
     AppConfig,
     Source,
     config_path,
-    load_config,
+    load_config_checked,
     normalize_proxy,
     platform_for_url,
     save_config,
@@ -25,7 +27,7 @@ from .config import (
 )
 from .black_filler import BlackFillerController
 from .black_media import ensure_black_media
-from .cookies import best_cookie, scan_cookie_dir, validate_cookie
+from .cookies import best_cookie, inspect_cookie_file, scan_cookie_dir, validate_cookie
 from .preview import PlayerController, PreviewController
 from .relay import RelayController
 from .streamlink_cli import ToolError, detect_environment, list_streams
@@ -76,9 +78,8 @@ class SourceDialog(tk.Toplevel):
         ttk.Entry(frame, textvariable=self.proxy_var, width=44).grid(
             row=4, column=1, sticky="ew", pady=4
         )
-        ttk.Button(frame, text="测试", command=self._test_proxy).grid(
-            row=4, column=2, padx=(6, 0), pady=4
-        )
+        self.proxy_test_button = ttk.Button(frame, text="测试", command=self._test_proxy)
+        self.proxy_test_button.grid(row=4, column=2, padx=(6, 0), pady=4)
         ttk.Label(frame, text="Cookie 文件").grid(row=5, column=0, sticky="w", pady=4)
         cookie_row = ttk.Frame(frame)
         cookie_row.grid(row=5, column=1, sticky="ew", pady=4)
@@ -137,29 +138,39 @@ class SourceDialog(tk.Toplevel):
             if parsed.scheme and parsed.netloc
             else "https://www.gstatic.com/generate_204"
         )
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-        )
-        try:
-            with opener.open(target, timeout=10) as response:
-                status = getattr(response, "status", 200)
-            messagebox.showinfo(
-                "代理测试",
-                f"通过 {proxy} 连接 {target} 成功（HTTP {status}）。",
-                parent=self,
+        results: queue.Queue = queue.Queue()
+
+        def worker():
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": proxy, "https": proxy})
             )
-        except urllib.error.HTTPError as error:
-            messagebox.showinfo(
-                "代理测试",
-                f"代理已连通，目标返回 HTTP {error.code}。",
-                parent=self,
-            )
-        except Exception as error:
-            messagebox.showerror(
-                "代理测试",
-                f"通过 {proxy} 连接 {target} 失败：\n{error}",
-                parent=self,
-            )
+            try:
+                with opener.open(target, timeout=10) as response:
+                    status = getattr(response, "status", 200)
+                results.put((
+                    "info",
+                    f"通过 {proxy} 连接 {target} 成功（HTTP {status}）。",
+                ))
+            except urllib.error.HTTPError as error:
+                results.put(("info", f"代理已连通，目标返回 HTTP {error.code}。"))
+            except Exception as error:
+                results.put(("error", f"通过 {proxy} 连接 {target} 失败：\n{error}"))
+
+        def poll():
+            if not self.winfo_exists():
+                return
+            try:
+                level, message = results.get_nowait()
+            except queue.Empty:
+                self.after(100, poll)
+                return
+            self.proxy_test_button.configure(state="normal")
+            show = messagebox.showinfo if level == "info" else messagebox.showerror
+            show("代理测试", message, parent=self)
+
+        self.proxy_test_button.configure(state="disabled")
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(100, poll)
 
     def _save(self):
         name = self.name_var.get().strip()
@@ -391,7 +402,7 @@ class RelayApp(tk.Tk):
     def __init__(self, portable: bool = False):
         super().__init__()
         self.portable = portable
-        self.config = load_config(portable)
+        self.config, config_error = load_config_checked(portable)
         self.events: queue.Queue = queue.Queue()
         self.controller: RelayController | None = None
         self.active_source: Source | None = None
@@ -409,6 +420,9 @@ class RelayApp(tk.Tk):
         self.switch_black_preview = False
         self.switch_black_placeholder = False
         self.source_rows: list[Source] = []
+        self._log_file: tuple[str, TextIO] | None = None
+        self._listing_streams = False
+        self._cookie_scan_in_flight = False
         self.title("Bili Relay - 无转码转推")
         self.geometry("1180x760")
         self.minsize(980, 640)
@@ -421,6 +435,9 @@ class RelayApp(tk.Tk):
         self.after(8000, self._tick_cookies)
         self.after(300, self._detect_environment)
         threading.Thread(target=self._prepare_black_media, daemon=True).start()
+        if config_error:
+            self._append_log(f"[error] {config_error}")
+            self.after(200, lambda: messagebox.showwarning("配置文件", config_error, parent=self))
 
     def _detect_environment(self):
         def worker():
@@ -642,24 +659,51 @@ class RelayApp(tk.Tk):
         except OSError as error:
             messagebox.showerror("保存失败", str(error), parent=self)
 
-    def _log_path(self) -> Path:
+    def _log_path(self, day: str | None = None) -> Path:
         logs = config_path(self.portable).parent / "logs"
         logs.mkdir(parents=True, exist_ok=True)
-        return logs / f"relay-{time.strftime('%Y%m%d')}.log"
+        return logs / f"relay-{day or time.strftime('%Y%m%d')}.log"
 
-    def _append_log(self, line: str):
-        stamp = time.strftime("%H:%M:%S")
+    def _close_log_file(self):
+        if self._log_file is not None:
+            _day, handle = self._log_file
+            self._log_file = None
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+    def _write_log_lines(self, lines: list[str], now: time.struct_time):
+        day = time.strftime("%Y%m%d", now)
+        full_stamp = time.strftime("%Y-%m-%d %H:%M:%S", now)
+        try:
+            if self._log_file is None or self._log_file[0] != day:
+                self._close_log_file()
+                handle = self._log_path(day).open("a", encoding="utf-8")
+                self._log_file = (day, handle)
+            else:
+                handle = self._log_file[1]
+            handle.write("".join(f"{full_stamp} {line}\n" for line in lines))
+            handle.flush()
+        except OSError:
+            self._close_log_file()
+
+    def _append_logs(self, lines: list[str]):
+        if not lines:
+            return
+        now = time.localtime()
+        stamp = time.strftime("%H:%M:%S", now)
         self.log_text.configure(state="normal")
-        self.log_text.insert("end", f"{stamp} {line}\n")
-        if int(self.log_text.index("end-1c").split(".")[0]) > 3000:
-            self.log_text.delete("1.0", "300.0")
+        self.log_text.insert("end", "".join(f"{stamp} {line}\n" for line in lines))
+        total_lines = int(self.log_text.index("end-1c").split(".")[0])
+        if total_lines > 3000:
+            self.log_text.delete("1.0", f"{total_lines - 2700}.0")
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
-        try:
-            with self._log_path().open("a", encoding="utf-8") as handle:
-                handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
-        except OSError:
-            pass
+        self._write_log_lines(lines, now)
+
+    def _append_log(self, line: str):
+        self._append_logs([line])
 
     def _clear_log(self):
         self.log_text.configure(state="normal")
@@ -707,7 +751,7 @@ class RelayApp(tk.Tk):
             return None
         return self.source_rows[index]
 
-    def _on_select_source(self, _event=None):
+    def _on_select_source(self, _event=None, scanned: dict | None = None):
         source = self._selected_source()
         if source is None:
             self.detail_name.configure(text="未选择")
@@ -717,17 +761,22 @@ class RelayApp(tk.Tk):
         self.detail_name.configure(text=source.name)
         self.detail_url.configure(text=source.url)
         self.stream_var.set(source.stream or "best")
-        info = self._resolve_cookie(source)
+        info = self._resolve_cookie(source, scanned=scanned)
         if info is None:
             self.detail_cookie.configure(text="未找到（将不使用 cookie）")
         else:
             self.detail_cookie.configure(text=str(info))
 
-    def _resolve_cookie(self, source: Source) -> Path | None:
+    def _resolve_cookie(
+        self, source: Source, scanned: dict | None = None
+    ) -> Path | None:
         if source.cookie_file.strip():
             path = Path(source.cookie_file.strip())
             if path.exists():
                 return path
+        if scanned is not None:
+            items = scanned.get(source.platform) or []
+            return items[0].path if items else None
         info = best_cookie(self.config.cookie_dir(self.portable), source.platform)
         return info.path if info is not None else None
 
@@ -738,9 +787,6 @@ class RelayApp(tk.Tk):
                     f"{source.name}: 未使用 cookie（公开流可以，会员流需要 cookie）"
                 )
             return
-        info = None
-        from .cookies import inspect_cookie_file
-
         info = inspect_cookie_file(cookie_path)
         if info is None:
             self._append_log(f"{source.name}: cookie 文件无效：{cookie_path}")
@@ -750,9 +796,9 @@ class RelayApp(tk.Tk):
             for issue in issues:
                 self._append_log(f"{source.name}: cookie 警告：{issue}")
 
-    def refresh_cookie_status(self, resync_source: bool = True):
-        directory = self.config.cookie_dir(self.portable)
-        found = scan_cookie_dir(directory)
+    def _apply_cookie_scan(
+        self, directory: Path, found: dict, resync_source: bool = True
+    ):
         parts = []
         for platform in ("youtube", "nicovideo"):
             items = found.get(platform) or []
@@ -764,25 +810,42 @@ class RelayApp(tk.Tk):
                 parts.append(f"{PLATFORM_LABELS[platform]}: 无")
         self.cookie_status.configure(text=f"{directory}  |  " + "  |  ".join(parts))
         if resync_source:
-            self._on_select_source()
+            self._on_select_source(scanned=found)
         else:
             source = self._selected_source()
             if source is not None:
-                info = self._resolve_cookie(source)
+                info = self._resolve_cookie(source, scanned=found)
                 self.detail_cookie.configure(
                     text=str(info) if info is not None else "未找到（将不使用 cookie）"
                 )
 
+    def refresh_cookie_status(self, resync_source: bool = True):
+        directory = self.config.cookie_dir(self.portable)
+        found = scan_cookie_dir(directory)
+        self._apply_cookie_scan(directory, found, resync_source=resync_source)
+
     def _tick_cookies(self):
-        self.refresh_cookie_status(resync_source=False)
+        if not self._cookie_scan_in_flight:
+            self._cookie_scan_in_flight = True
+            directory = self.config.cookie_dir(self.portable)
+
+            def worker():
+                try:
+                    found = scan_cookie_dir(directory)
+                except OSError:
+                    found = {"youtube": [], "nicovideo": []}
+                self.events.put(
+                    {"type": "cookie_scan", "directory": directory, "found": found}
+                )
+
+            threading.Thread(target=worker, daemon=True).start()
         self.after(8000, self._tick_cookies)
 
     def _open_cookie_dir(self):
         directory = self.config.cookie_dir(self.portable)
         directory.mkdir(parents=True, exist_ok=True)
-        import os
-
-        os.startfile(str(directory)) if os.name == "nt" else None
+        if os.name == "nt":
+            os.startfile(str(directory))
 
     def _open_settings(self):
         SettingsDialog(self)
@@ -898,10 +961,14 @@ class RelayApp(tk.Tk):
         messagebox.showinfo("导入来源", f"导入 {imported} 个来源。", parent=self)
 
     def _list_streams(self):
+        if self._listing_streams:
+            return
         source = self._selected_source()
         if source is None:
             return
         cookie_path = self._resolve_cookie(source)
+        self._listing_streams = True
+        self._refresh_running_state()
         self._append_log(f"获取 {source.name} 的流列表...")
 
         def worker():
@@ -913,7 +980,7 @@ class RelayApp(tk.Tk):
                     {"type": "streams", "streams": streams, "source": source.name}
                 )
             except ToolError as error:
-                self.events.put({"type": "error", "message": str(error)})
+                self.events.put({"type": "streams_error", "message": str(error)})
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1043,7 +1110,7 @@ class RelayApp(tk.Tk):
     def _start_black_filler(self):
         if not self.config.relay.black_placeholder:
             return
-        if not validate_push_url(self.config.bilibili.effective_url().strip()):
+        if validate_push_url(self.config.bilibili.effective_url().strip()) is not None:
             return
         self._stop_black_filler()
         self.black_session_id += 1
@@ -1064,17 +1131,42 @@ class RelayApp(tk.Tk):
     def _start_black_preview(self, source: Source):
         if self.relay_ready:
             return
-        try:
-            media = ensure_black_media(self.config)
-        except ToolError as error:
-            self._append_log(f"[preview] 黑屏占位生成失败：{error}")
-            return
         self._stop_preview(clear_wanted=False)
         self.preview_wanted = True
         self.preview_pending_for_relay = source
+        self.preview_status_var.set("预览: 准备黑屏")
+        token = self.preview_session_id
+
+        # ensure_black_media may have to render the file (up to ~2 minutes, or
+        # wait for the startup render holding its lock); keep the UI responsive.
+        def worker():
+            try:
+                media = ensure_black_media(self.config)
+                self.events.put(
+                    {"type": "switch_black_media", "token": token, "path": str(media)}
+                )
+            except ToolError as error:
+                self.events.put(
+                    {"type": "switch_black_media", "token": token, "error": str(error)}
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_black_preview(self, event: dict):
+        source = self.preview_pending_for_relay
+        if (
+            event.get("token") != self.preview_session_id
+            or self.relay_ready
+            or source is None
+        ):
+            return
+        if event.get("error"):
+            self._append_log(f"[preview] 黑屏占位生成失败：{event['error']}")
+            self.preview_status_var.set("预览: 等待推流就绪")
+            return
         self.preview_session_id += 1
         controller = PlayerController(
-            self.config, source, str(media), self.events, self.preview_session_id
+            self.config, source, event["path"], self.events, self.preview_session_id
         )
         if controller.start():
             self.preview_controller = controller
@@ -1136,35 +1228,68 @@ class RelayApp(tk.Tk):
     def _refresh_running_state(self):
         running = self.controller is not None and self.controller.is_running()
         self.start_button.configure(state="disabled" if running else "normal")
-        self.list_button.configure(state="disabled" if running else "normal")
+        self.list_button.configure(
+            state="disabled" if (running or self._listing_streams) else "normal"
+        )
         self.stop_button.configure(state="normal" if running else "disabled")
         if running and self.active_source is not None:
             self.status_var.set(f"running · {self.active_source.name}")
         elif self.status_var.get().startswith("running"):
             self.status_var.set("idle")
 
-    def _drain_events(self):
-        try:
-            while True:
-                event = self.events.get_nowait()
-                self._handle_event(event)
-        except queue.Empty:
-            pass
-        self.after(100, self._drain_events)
-
-    def _handle_event(self, event: dict):
+    def _event_is_current(self, event: dict) -> bool:
         kind = event.get("type", "")
         session = event.get("session")
+        if session is None:
+            return True
         if kind.startswith("preview_"):
-            if session is not None and session != self.preview_session_id:
-                return
-        elif kind.startswith("black_"):
-            if session is not None and session != self.black_session_id:
-                return
-        elif session is not None and session != self.session_id:
+            return session == self.preview_session_id
+        if kind.startswith("black_"):
+            return session == self.black_session_id
+        return session == self.session_id
+
+    def _drain_events(self):
+        processed = 0
+        pending_logs: list[str] = []
+        hit_limit = False
+        try:
+            while processed < 200:
+                event = self.events.get_nowait()
+                processed += 1
+                if not self._event_is_current(event):
+                    continue
+                kind = event.get("type", "")
+                if kind == "log":
+                    pending_logs.append(event.get("line", ""))
+                    continue
+                if kind == "preview_log":
+                    pending_logs.append(f"[preview] {event.get('line', '')}")
+                    continue
+                if kind == "black_log":
+                    pending_logs.append(event.get("line", ""))
+                    continue
+                if pending_logs:
+                    self._append_logs(pending_logs)
+                    pending_logs = []
+                self._handle_event(event)
+            hit_limit = not self.events.empty()
+        except queue.Empty:
+            pass
+        if pending_logs:
+            self._append_logs(pending_logs)
+        self.after(10 if hit_limit else 100, self._drain_events)
+
+    def _handle_event(self, event: dict):
+        if not self._event_is_current(event):
             return
+        kind = event.get("type", "")
         if kind == "log":
             self._append_log(event.get("line", ""))
+        elif kind == "cookie_scan":
+            self._cookie_scan_in_flight = False
+            self._apply_cookie_scan(
+                event["directory"], event["found"], resync_source=False
+            )
         elif kind == "status":
             text = event.get("text", "")
             if text == "idle":
@@ -1197,6 +1322,8 @@ class RelayApp(tk.Tk):
                 self._append_log(f"编码检查失败：video={video}, audio={audio}")
         elif kind == "error":
             self._append_log(f"[error] {event.get('message', '')}")
+        elif kind == "switch_black_media":
+            self._open_black_preview(event)
         elif kind == "black_log":
             self._append_log(event.get("line", ""))
         elif kind == "black_error":
@@ -1247,6 +1374,8 @@ class RelayApp(tk.Tk):
             self.preview_status_var.set("预览: 关闭")
             self.preview_button.configure(text="本地预览")
         elif kind == "streams":
+            self._listing_streams = False
+            self._refresh_running_state()
             streams = event.get("streams") or []
             if streams:
                 self.stream_combo.configure(values=streams)
@@ -1254,6 +1383,10 @@ class RelayApp(tk.Tk):
                 self._append_log(f"{event.get('source')}: {', '.join(streams)}")
             else:
                 self._append_log(f"{event.get('source')}: 没有可用流")
+        elif kind == "streams_error":
+            self._listing_streams = False
+            self._refresh_running_state()
+            self._append_log(f"[error] {event.get('message', '')}")
         elif kind == "finished":
             self.controller = None
             self.active_source = None
@@ -1281,21 +1414,26 @@ class RelayApp(tk.Tk):
                 "退出", "推流仍在进行，退出会停止推流。继续？", parent=self
             ):
                 return
-            self.controller.stop()
-            self.controller.join(5)
-        if self.preview_controller is not None:
-            self.preview_controller.stop()
-            self.preview_controller.join(3)
+        active_controllers = [
+            (self.controller, 5.0),
+            (self.preview_controller, 3.0),
+            (self.black_filler, 3.0),
+        ]
+        for controller, _timeout in active_controllers:
+            if controller is not None:
+                controller.stop()
+        for controller, timeout in active_controllers:
+            if controller is not None:
+                controller.join(timeout)
+        self.controller = None
         self.preview_controller = None
-        if self.black_filler is not None:
-            self.black_filler.stop()
-            self.black_filler.join(3)
         self.black_filler = None
         self._apply_push_target()
         try:
             save_config(self.config, self.portable)
         except OSError:
             pass
+        self._close_log_file()
         self.destroy()
 
 

@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from .config import AppConfig, normalize_proxy
+from .process import popen_kwargs
 
 OBS_BUNDLED_PYTHON = Path(
     r"C:\ProgramData\obs-studio\plugins\obs-streamlink\data\Python312\python.exe"
@@ -53,6 +54,7 @@ def _python_has_streamlink(command: tuple[str, ...]) -> bool:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=15,
+            **popen_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return False
@@ -190,7 +192,11 @@ def build_streamlink_args(
     args += ["--stream-segment-attempts", "3"]
     args += ["--retry-open", "3"]
     if config.relay.low_latency:
-        args += ["--hls-segment-stream-data"]
+        args += [
+            "--hls-segment-stream-data",
+            "--hls-playlist-reload-time",
+            "segment",
+        ]
     if cookie_file is not None:
         args += ["--http-cookies-file", str(cookie_file)]
     args += ["-O", url, stream or "best"]
@@ -220,6 +226,7 @@ def list_streams(
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            **popen_kwargs(),
         )
     except subprocess.TimeoutExpired as error:
         raise ToolError("获取流列表超时") from error

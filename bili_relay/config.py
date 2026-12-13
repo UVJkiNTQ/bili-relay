@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 import os
 import sys
-from dataclasses import asdict, dataclass, field, fields
+import time
+from dataclasses import MISSING, asdict, dataclass, field, fields
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -51,11 +52,38 @@ def platform_for_url(url: str) -> str:
     return "other"
 
 
+def _coerce(value, default):
+    """Coerce a JSON value to the type of the field default; None means default."""
+    if value is None:
+        return default
+    if isinstance(default, bool):
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on")
+        return bool(value)
+    if isinstance(default, (int, float)) and not isinstance(value, bool):
+        try:
+            return type(default)(value)
+        except (TypeError, ValueError):
+            return default
+    if isinstance(default, str):
+        return value if isinstance(value, str) else str(value)
+    return value
+
+
 def _values(cls, data):
     if not isinstance(data, dict):
         data = {}
-    names = {item.name for item in fields(cls)}
-    return {key: value for key, value in data.items() if key in names}
+    values = {}
+    for item in fields(cls):
+        if item.name not in data:
+            continue
+        value = data[item.name]
+        if item.default is not MISSING:
+            value = _coerce(value, item.default)
+        elif value is None:
+            continue
+        values[item.name] = value
+    return values
 
 
 @dataclass
@@ -181,7 +209,7 @@ class Paths:
 
 @dataclass
 class RelayOptions:
-    hls_live_edge: int = 3
+    hls_live_edge: int = 2
     segment_threads: int = 4
     segment_timeout: float = 10.0
     low_latency: bool = True
@@ -242,7 +270,7 @@ class AppConfig:
         config.preview = PreviewOptions.from_dict(data.get("preview"))
         config.sources = [
             Source.from_dict(item)
-            for item in data.get("sources", [])
+            for item in (data.get("sources") or [])
             if isinstance(item, dict)
         ]
         config.last_source = str(data.get("last_source") or "")
@@ -255,14 +283,32 @@ class AppConfig:
         return path
 
 
-def load_config(portable: bool = False) -> AppConfig:
+def load_config_checked(portable: bool = False) -> tuple[AppConfig, str | None]:
+    """Load the config; on failure back up the unreadable file and report why.
+
+    The backup keeps a later save of the default config from destroying the
+    user's stream key and sources.
+    """
     path = config_path(portable)
     if not path.exists():
-        return AppConfig()
+        return AppConfig(), None
     try:
-        return AppConfig.from_dict(json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError, TypeError):
-        return AppConfig()
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return AppConfig.from_dict(data), None
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        backup = path.with_name(f"{path.name}.bad-{time.strftime('%Y%m%d-%H%M%S')}")
+        try:
+            path.replace(backup)
+        except OSError as backup_error:
+            return AppConfig(), (
+                f"配置文件读取失败（{error}），且无法备份（{backup_error}）。"
+                f"保存前请手动备份：{path}"
+            )
+        return AppConfig(), f"配置文件读取失败（{error}），已备份为：{backup}"
+
+
+def load_config(portable: bool = False) -> AppConfig:
+    return load_config_checked(portable)[0]
 
 
 def save_config(config: AppConfig, portable: bool = False) -> Path:

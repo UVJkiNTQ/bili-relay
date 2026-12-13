@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
 COOKIE_SUFFIXES = {"", ".txt", ".cookie", ".cookies"}
+_CACHE_LOCK = threading.Lock()
+_COOKIE_CACHE: dict[Path, tuple[int, int, CookieFile | None]] = {}
+_COOKIE_CACHE_LIMIT = 256
 
 YOUTUBE_DOMAINS = ("youtube.com", "youtu.be", "googlevideo.com")
 NICONICO_DOMAINS = ("nicovideo.jp", "niconico.com")
@@ -41,16 +45,30 @@ def parse_netscape(path: Path) -> list[tuple[str, str, str]] | None:
 
 
 def inspect_cookie_file(path: Path) -> CookieFile | None:
-    rows = parse_netscape(path)
-    if not rows:
-        return None
     try:
-        mtime = path.stat().st_mtime
+        stat = path.stat()
     except OSError:
+        with _CACHE_LOCK:
+            _COOKIE_CACHE.pop(path, None)
         return None
-    domains = {domain.lstrip(".").lower() for domain, _name, _value in rows}
-    names = {name for _domain, name, _value in rows}
-    return CookieFile(path=path, mtime=mtime, domains=domains, names=names)
+    signature = (stat.st_mtime_ns, stat.st_size)
+    with _CACHE_LOCK:
+        cached = _COOKIE_CACHE.get(path)
+        if cached is not None and cached[0] == signature[0] and cached[1] == signature[1]:
+            return cached[2]
+    rows = parse_netscape(path)
+    info: CookieFile | None
+    if not rows:
+        info = None
+    else:
+        domains = {domain.lstrip(".").lower() for domain, _name, _value in rows}
+        names = {name for _domain, name, _value in rows}
+        info = CookieFile(path=path, mtime=stat.st_mtime, domains=domains, names=names)
+    with _CACHE_LOCK:
+        if len(_COOKIE_CACHE) >= _COOKIE_CACHE_LIMIT:
+            _COOKIE_CACHE.clear()
+        _COOKIE_CACHE[path] = (signature[0], signature[1], info)
+    return info
 
 
 def detect_platforms(info: CookieFile) -> set[str]:

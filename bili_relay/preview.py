@@ -7,7 +7,7 @@ from queue import Queue
 
 from .config import AppConfig, Source
 from .http_preview import PreviewHttpServer
-from .process import popen_kwargs, terminate
+from .process import popen_kwargs, stream_stderr, terminate
 from .streamlink_cli import ToolError, build_player_command, build_streamlink_args
 
 
@@ -27,6 +27,7 @@ class PreviewController:
         self.session_id = session_id
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._proc_lock = threading.Lock()
         self._processes: list[subprocess.Popen] = []
         self._server: PreviewHttpServer | None = None
 
@@ -84,7 +85,6 @@ class PreviewController:
             self._emit("error", message=str(error))
             self._emit("finished")
             return
-        title = self.source.name or "Preview"
         self._emit("status", text="running")
         self._emit(
             "log",
@@ -117,21 +117,28 @@ class PreviewController:
             self._emit("error", message=f"启动播放器失败：{error}")
             self._emit("finished")
             return
-        self._processes = [upstream, player]
-        if self._stop.is_set():
-            self._terminate_all()
+        with self._proc_lock:
+            if self._stop.is_set():
+                should_abort = True
+            else:
+                self._processes = [upstream, player]
+                should_abort = False
+        if should_abort:
+            terminate(upstream)
+            terminate(player)
             server.stop()
             self._server = None
             self._emit("finished")
             return
         threading.Thread(
-            target=self._read_stderr,
-            args=(upstream, "streamlink"),
+            target=stream_stderr,
+            args=(upstream, lambda text: self._emit("log", line=f"[streamlink] {text}")),
             daemon=True,
         ).start()
+        player_name = Path(player_args[0]).name
         threading.Thread(
-            target=self._read_stderr,
-            args=(player, Path(player_args[0]).name),
+            target=stream_stderr,
+            args=(player, lambda text: self._emit("log", line=f"[{player_name}] {text}")),
             daemon=True,
         ).start()
         threading.Thread(
@@ -143,10 +150,11 @@ class PreviewController:
             if player.poll() is not None:
                 break
             if upstream.poll() is not None:
-                try:
-                    player.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    pass
+                if not self._stop.is_set():
+                    try:
+                        player.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        pass
                 break
             self._stop.wait(0.2)
         self._terminate_all()
@@ -159,9 +167,10 @@ class PreviewController:
         stream = upstream.stdout
         if stream is None:
             return
+        read_chunk = getattr(stream, "read1", stream.read)
         try:
             while not self._stop.is_set():
-                chunk = stream.read(65536)
+                chunk = read_chunk(65536)
                 if not chunk:
                     break
                 server.publish(chunk)
@@ -174,28 +183,11 @@ class PreviewController:
                 pass
 
     def _terminate_all(self):
-        for process in list(self._processes):
+        with self._proc_lock:
+            processes = list(self._processes)
+            self._processes = []
+        for process in processes:
             terminate(process)
-        self._processes = []
-
-    def _read_stderr(self, process: subprocess.Popen, name: str):
-        stream = process.stderr
-        if stream is None:
-            return
-        while True:
-            try:
-                line = stream.readline()
-            except (OSError, ValueError):
-                break
-            if not line:
-                break
-            text = line.decode("utf-8", errors="replace").rstrip()
-            if text:
-                self._emit("log", line=f"[{name}] {text}")
-        try:
-            stream.close()
-        except OSError:
-            pass
 
 
 class PlayerController:
@@ -214,6 +206,7 @@ class PlayerController:
         self.session_id = session_id
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._proc_lock = threading.Lock()
         self._processes: list[subprocess.Popen] = []
 
     def _emit(self, kind: str, **payload):
@@ -234,9 +227,14 @@ class PlayerController:
 
     def stop(self):
         self._stop.set()
-        for process in list(self._processes):
+        self._terminate_all()
+
+    def _terminate_all(self):
+        with self._proc_lock:
+            processes = list(self._processes)
+            self._processes = []
+        for process in processes:
             terminate(process)
-        self._processes = []
 
     def join(self, timeout: float | None = None):
         if self._thread is not None:
@@ -265,39 +263,24 @@ class PlayerController:
             self._emit("error", message=f"启动播放器失败：{error}")
             self._emit("finished")
             return
-        self._processes = [player]
-        if self._stop.is_set():
+        with self._proc_lock:
+            if self._stop.is_set():
+                should_abort = True
+            else:
+                self._processes = [player]
+                should_abort = False
+        if should_abort:
             terminate(player)
-            self._processes = []
             self._emit("finished")
             return
+        player_name = Path(player_args[0]).name
         threading.Thread(
-            target=self._read_stderr,
-            args=(player, Path(player_args[0]).name),
+            target=stream_stderr,
+            args=(player, lambda text: self._emit("log", line=f"[{player_name}] {text}")),
             daemon=True,
         ).start()
         while not self._stop.is_set() and player.poll() is None:
             self._stop.wait(0.2)
-        terminate(player)
-        self._processes = []
+        self._terminate_all()
         self._emit("status", text="idle")
         self._emit("finished")
-
-    def _read_stderr(self, process: subprocess.Popen, name: str):
-        stream = process.stderr
-        if stream is None:
-            return
-        while True:
-            try:
-                line = stream.readline()
-            except (OSError, ValueError):
-                break
-            if not line:
-                break
-            text = line.decode("utf-8", errors="replace").rstrip()
-            if text:
-                self._emit("log", line=f"[{name}] {text}")
-        try:
-            stream.close()
-        except OSError:
-            pass

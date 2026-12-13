@@ -9,15 +9,19 @@ from queue import Queue
 
 from .config import AppConfig, Source, validate_push_url
 from .http_preview import PreviewHttpServer
-from .process import popen_kwargs, terminate
+from .process import (
+    container_args,
+    popen_kwargs,
+    redact_secrets,
+    stream_stderr,
+    terminate,
+)
 from .streamlink_cli import ToolError, build_streamlink_args, resolve_ffmpeg
 
 STREAM_LINE = re.compile(r"Stream\s+#\d+:\d+.*?:\s*(Video|Audio):\s*([A-Za-z0-9_]+)")
-SECRET_QUERY = re.compile(
-    r"(key|streamname|streamid|token|sign|sig|expires)=[^&\s'\"]+",
-    re.IGNORECASE,
-)
-PROXY_CREDENTIALS = re.compile(r"(https?://)[^@\s/]+@", re.IGNORECASE)
+# A run that stayed up this long counts as healthy: the next reconnect starts
+# the backoff from retry_min_delay again instead of continuing to escalate.
+HEALTHY_RUN_SECONDS = 60.0
 
 
 class RelayController:
@@ -36,6 +40,7 @@ class RelayController:
         self.session_id = session_id
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._proc_lock = threading.Lock()
         self._processes: list[subprocess.Popen] = []
         self._fatal = False
         self._video_codec: str | None = None
@@ -83,10 +88,7 @@ class RelayController:
         return self._thread is not None and self._thread.is_alive()
 
     def _redact(self, text: str) -> str:
-        if self._push_url:
-            text = text.replace(self._push_url, "<bilibili-rtmp>")
-        text = PROXY_CREDENTIALS.sub(r"\1***@", text)
-        return SECRET_QUERY.sub(lambda match: f"{match.group(1)}=***", text)
+        return redact_secrets(text, self._push_url)
 
     def _supervise(self):
         attempt = 0
@@ -94,10 +96,13 @@ class RelayController:
             attempt += 1
             status = "running" if attempt == 1 else f"reconnecting ({attempt - 1})"
             self._emit("status", text=status)
+            run_started = time.monotonic()
             try:
                 self._run_once()
             except Exception as error:
                 self._emit("error", message=str(error))
+            if time.monotonic() - run_started >= HEALTHY_RUN_SECONDS:
+                attempt = 1
             if self._fatal:
                 break
             if self._stop.is_set():
@@ -134,13 +139,7 @@ class RelayController:
         self._codec_checked = False
         self._audio_timer_started = False
         self._in_output = False
-        is_srt = self._push_url.lower().startswith("srt://")
-        container = (
-            ["-f", "mpegts"]
-            if is_srt
-            else ["-f", "flv", "-flvflags", "no_duration_filesize"]
-        )
-        target_label = "bilibili-srt" if is_srt else "bilibili-rtmp"
+        container, target_label = container_args(self._push_url)
         self._emit("log", line="启动上游: " + self._redact(" ".join(streamlink_args)))
         self._emit(
             "log",
@@ -179,6 +178,12 @@ class RelayController:
                     "-nostats",
                     "-loglevel",
                     "info",
+                    "-fflags",
+                    "nobuffer",
+                    "-probesize",
+                    "1000000",
+                    "-analyzeduration",
+                    "1500000",
                     "-i",
                     "pipe:0",
                     "-c",
@@ -197,9 +202,16 @@ class RelayController:
             terminate(upstream)
             self._stop_preview_server()
             return
-        self._processes = [upstream, encoder]
-        if self._stop.is_set() or self._fatal:
-            self._terminate_all()
+        with self._proc_lock:
+            if self._stop.is_set() or self._fatal:
+                should_abort = True
+            else:
+                self._processes = [upstream, encoder]
+                should_abort = False
+        if should_abort:
+            terminate(upstream)
+            terminate(encoder)
+            self._stop_preview_server()
             return
         threading.Thread(
             target=self._read_stderr,
@@ -220,12 +232,13 @@ class RelayController:
             if encoder.poll() is not None:
                 break
             if upstream.poll() is not None:
-                try:
-                    encoder.wait(timeout=4)
-                except subprocess.TimeoutExpired:
-                    pass
+                if not self._stop.is_set():
+                    try:
+                        encoder.wait(timeout=4)
+                    except subprocess.TimeoutExpired:
+                        pass
                 break
-            time.sleep(0.2)
+            self._stop.wait(0.2)
         self._terminate_all()
 
     def _pump(
@@ -236,9 +249,10 @@ class RelayController:
     ):
         source = upstream.stdout
         destination = encoder.stdin
+        read_chunk = getattr(source, "read1", source.read) if source is not None else None
         try:
             while not self._stop.is_set() and not self._fatal:
-                chunk = source.read(65536) if source is not None else b""
+                chunk = read_chunk(65536) if read_chunk is not None else b""
                 if not chunk:
                     break
                 if server is not None:
@@ -262,9 +276,11 @@ class RelayController:
                     pass
 
     def _terminate_all(self):
-        for process in list(self._processes):
+        with self._proc_lock:
+            processes = list(self._processes)
+            self._processes = []
+        for process in processes:
             terminate(process)
-        self._processes = []
         self._stop_preview_server()
 
     def _stop_preview_server(self):
@@ -274,31 +290,19 @@ class RelayController:
             server.stop()
 
     def _read_stderr(self, process: subprocess.Popen, name: str):
-        stream = process.stderr
-        if stream is None:
-            return
-        while True:
-            try:
-                line = stream.readline()
-            except (OSError, ValueError):
-                break
-            if not line:
-                break
-            text = line.decode("utf-8", errors="replace").rstrip()
-            if not text:
-                continue
-            text = self._redact(text)
+        def handle_line(text: str):
             self._emit("log", line=f"[{name}] {text}")
             if name == "ffmpeg":
                 self._handle_ffmpeg_line(text)
-        try:
-            stream.close()
-        except OSError:
-            pass
+
+        stream_stderr(process, handle_line, push_url=self._push_url)
 
     def _handle_ffmpeg_line(self, line: str):
         if line.startswith("Output #") or "Output #0" in line:
             self._in_output = True
+            # All input streams are listed before the output section, so a
+            # missing audio stream is final by now.
+            self._validate_codecs(final=True)
         if self._in_output or "->" in line:
             return
         match = STREAM_LINE.search(line)
@@ -330,7 +334,7 @@ class RelayController:
         timer.daemon = True
         timer.start()
 
-    def _validate_codecs(self):
+    def _validate_codecs(self, final: bool = False):
         if self._codec_checked or not self._video_codec:
             return
         video_ok = self._video_codec in self.config.relay.allowed_video
@@ -338,9 +342,12 @@ class RelayController:
             self._audio_codec is None
             or self._audio_codec in self.config.relay.allowed_audio
         )
-        if self._audio_codec is None:
-            self._emit("codec", video=self._video_codec, audio=None, ok=video_ok)
+        if self._audio_codec is None and not final:
+            # Wait for the audio stream (or the output section) before
+            # reporting success; an incompatible video can fail right away.
             if not video_ok:
+                self._codec_checked = True
+                self._emit("codec", video=self._video_codec, audio=None, ok=False)
                 self._fail_codec()
             return
         self._codec_checked = True

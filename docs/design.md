@@ -335,7 +335,7 @@ GUI：
 | 用户切源 | 主动 stop，不触发重试，finished 后启动新源 |
 | 重复启动 | controller 运行中时拒绝；切换走 pending 流程 |
 
-重试间隔：`min(retry_max_delay, retry_min_delay * 2^(attempt-1))`。
+重试间隔：`min(retry_max_delay, retry_min_delay * 2^(attempt-1))`。单次运行持续 ≥ 60 秒视为健康，`attempt` 重置，下次断线从 `retry_min_delay` 重新开始退避。
 
 ## 10. 安全
 

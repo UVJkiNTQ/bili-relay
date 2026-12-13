@@ -1,7 +1,56 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
+from collections.abc import Callable
+
+SECRET_QUERY = re.compile(
+    r"(key|streamname|streamid|token|sign|sig|expires)=[^&\s'\"]+",
+    re.IGNORECASE,
+)
+PROXY_CREDENTIALS = re.compile(r"(https?://)[^@\s/]+@", re.IGNORECASE)
+
+
+def redact_secrets(text: str, push_url: str = "") -> str:
+    if push_url:
+        text = text.replace(push_url, "<bilibili-rtmp>")
+    text = PROXY_CREDENTIALS.sub(r"\1***@", text)
+    return SECRET_QUERY.sub(lambda match: f"{match.group(1)}=***", text)
+
+
+def container_args(push_url: str) -> tuple[list[str], str]:
+    if push_url.lower().startswith("srt://"):
+        return ["-f", "mpegts"], "bilibili-srt"
+    return ["-f", "flv", "-flvflags", "no_duration_filesize"], "bilibili-rtmp"
+
+
+def stream_stderr(
+    process: subprocess.Popen,
+    on_line: Callable[[str], None],
+    *,
+    push_url: str = "",
+) -> None:
+    stream = process.stderr
+    if stream is None:
+        return
+    try:
+        while True:
+            try:
+                line = stream.readline()
+            except (OSError, ValueError):
+                break
+            if not line:
+                break
+            text = line.decode("utf-8", errors="replace").rstrip()
+            if not text:
+                continue
+            on_line(redact_secrets(text, push_url))
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
 
 
 def popen_kwargs(show_window: bool = False) -> dict:

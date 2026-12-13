@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import tempfile
 import threading
@@ -29,6 +30,9 @@ def _ensure_black_media(config: AppConfig) -> Path:
     except OSError:
         pass
     ffmpeg = resolve_ffmpeg(config)
+    # Render to a temporary file and rename on success, so an interrupted run
+    # never leaves a truncated file that the size check above would accept.
+    partial = path.with_name(f"{path.name}.{os.getpid()}.partial")
     command = [
         ffmpeg,
         "-y",
@@ -63,7 +67,7 @@ def _ensure_black_media(config: AppConfig) -> Path:
         "96k",
         "-f",
         "mpegts",
-        str(path),
+        str(partial),
     ]
     try:
         result = subprocess.run(
@@ -73,9 +77,15 @@ def _ensure_black_media(config: AppConfig) -> Path:
             timeout=120,
             **popen_kwargs(),
         )
+        if result.returncode != 0 or not partial.is_file():
+            message = result.stderr.decode("utf-8", "replace").strip()
+            raise ToolError(f"生成黑屏占位视频失败：{message[-500:]}")
+        os.replace(partial, path)
     except (OSError, subprocess.SubprocessError) as error:
         raise ToolError(f"生成黑屏占位视频失败：{error}") from error
-    if result.returncode != 0 or not path.is_file():
-        message = result.stderr.decode("utf-8", "replace").strip()
-        raise ToolError(f"生成黑屏占位视频失败：{message[-500:]}")
+    finally:
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError:
+            pass
     return path
