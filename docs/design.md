@@ -185,6 +185,8 @@ Streamlink CLI 原生支持 `--http-cookies-file PATH`，会按 domain/path/secu
 
 ffmpeg 走 `paths.ffmpeg` → PATH；播放器走优先级探测。检测结果直接写入日志，设置里的路径字段只是覆盖，不是必填项。
 
+环境检测同时读取本地 `streamlink --version` 并在后台查询 PyPI 最新版本，发现更新时在日志提示并在「更新 Streamlink」按钮上标出目标版本。点击按钮后经用户确认执行更新：优先在当前可写 Python 环境运行 `pip install --upgrade streamlink`；若当前是无 `pip` 的 OBS 插件自带运行时，则在系统 Python 中安装/升级最新版（不修改 OBS 插件目录），完成后清理检测缓存并自动优先使用新版；无 `pip` 环境时回退到 `winget` 或打开官方发布页。
+
 ## 6. 进程与线程模型
 
 `RelayController`：

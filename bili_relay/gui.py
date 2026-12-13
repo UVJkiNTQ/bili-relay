@@ -9,6 +9,7 @@ import time
 import tkinter as tk
 import urllib.error
 import urllib.request
+import webbrowser
 from dataclasses import asdict
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -30,7 +31,16 @@ from .black_media import ensure_black_media
 from .cookies import best_cookie, inspect_cookie_file, scan_cookie_dir, validate_cookie
 from .preview import PlayerController, PreviewController
 from .relay import RelayController
-from .streamlink_cli import ToolError, detect_environment, list_streams
+from .streamlink_cli import (
+    StreamlinkUpdatePlan,
+    ToolError,
+    check_streamlink_update,
+    clear_streamlink_cache,
+    detect_environment,
+    list_streams,
+    plan_streamlink_update,
+    run_streamlink_update,
+)
 
 PLATFORM_LABELS = {
     "youtube": "YouTube",
@@ -393,6 +403,7 @@ class SettingsDialog(tk.Toplevel):
         except ValueError:
             messagebox.showerror("保存失败", "数字字段格式不正确。", parent=self)
             return
+        clear_streamlink_cache()
         self.parent.save()
         self.parent.refresh_cookie_status()
         self.destroy()
@@ -423,6 +434,11 @@ class RelayApp(tk.Tk):
         self._log_file: tuple[str, TextIO] | None = None
         self._listing_streams = False
         self._cookie_scan_in_flight = False
+        self._checking_streamlink_update = False
+        self._updating_streamlink = False
+        self._streamlink_version: str | None = None
+        self._latest_streamlink_version: str | None = None
+        self._streamlink_has_update = False
         self.title("Bili Relay - 无转码转推")
         self.geometry("1180x760")
         self.minsize(980, 640)
@@ -440,8 +456,18 @@ class RelayApp(tk.Tk):
             self.after(200, lambda: messagebox.showwarning("配置文件", config_error, parent=self))
 
     def _detect_environment(self):
+        check_update = not self._checking_streamlink_update
+        if check_update:
+            self._checking_streamlink_update = True
+
         def worker():
-            self.events.put({"type": "env", "info": detect_environment(self.config)})
+            info = detect_environment(self.config)
+            self.events.put({"type": "env", "info": info})
+            if check_update:
+                result = check_streamlink_update(
+                    self.config, current_version=info.get("streamlink_version")
+                )
+                self.events.put({"type": "streamlink_update_check", "result": result})
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -603,6 +629,12 @@ class RelayApp(tk.Tk):
         ttk.Button(
             cookie_buttons, text="检测环境", command=self._detect_environment
         ).pack(side="left")
+        self.update_streamlink_button = ttk.Button(
+            cookie_buttons,
+            text="更新 Streamlink",
+            command=self._on_update_streamlink,
+        )
+        self.update_streamlink_button.pack(side="left", padx=(6, 0))
         ttk.Button(cookie_buttons, text="设置", command=self._open_settings).pack(
             side="left", padx=6
         )
@@ -1072,6 +1104,7 @@ class RelayApp(tk.Tk):
             self._active_preview_url = None
             self.preview_status_var.set(f"预览: {source.name} 启动中")
             self.preview_button.configure(text="关闭预览")
+            self._refresh_update_button()
         else:
             self.preview_controller = None
             self.preview_wanted = False
@@ -1106,6 +1139,7 @@ class RelayApp(tk.Tk):
         self._active_preview_url = None
         if clear_wanted:
             self.preview_wanted = False
+        self._refresh_update_button()
 
     def _start_black_filler(self):
         if not self.config.relay.black_placeholder:
@@ -1225,6 +1259,96 @@ class RelayApp(tk.Tk):
         self._stop_preview()
         self.controller.stop()
 
+    def _on_update_streamlink(self):
+        if self._updating_streamlink:
+            return
+        relay_running = self.controller is not None and self.controller.is_running()
+        preview_running = (
+            self.preview_controller is not None and self.preview_controller.is_running()
+        )
+        if relay_running or preview_running:
+            messagebox.showinfo(
+                "更新 Streamlink",
+                "请先停止当前推流和本地预览后再更新 Streamlink。",
+                parent=self,
+            )
+            return
+        self._updating_streamlink = True
+        self.update_streamlink_button.configure(text="准备更新...", state="disabled")
+
+        def worker():
+            plan = plan_streamlink_update(self.config)
+            self.events.put({"type": "streamlink_update_plan", "plan": plan})
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _confirm_streamlink_update(self, plan: StreamlinkUpdatePlan):
+        version_lines: list[str] = []
+        if self._streamlink_version:
+            version_lines.append(f"当前版本：{self._streamlink_version}")
+        if self._latest_streamlink_version:
+            version_lines.append(f"最新版本：{self._latest_streamlink_version}")
+        if (
+            self._streamlink_version
+            and self._latest_streamlink_version
+            and not self._streamlink_has_update
+        ):
+            version_lines.append("当前已是最新版本，仍可重新执行升级检查。")
+        details = "\n".join(version_lines)
+        body = f"{details}\n\n{plan.summary}" if details else plan.summary
+        if plan.command is None:
+            self._updating_streamlink = False
+            self._refresh_update_button()
+            if messagebox.askyesno(
+                "更新 Streamlink",
+                body + "\n\n是否现在打开官方下载页面？",
+                parent=self,
+            ):
+                webbrowser.open(plan.releases_url)
+            return
+        command_text = " ".join(plan.command)
+        if not messagebox.askyesno(
+            "更新 Streamlink",
+            f"{body}\n\n将执行命令：\n{command_text}\n\n确认继续？",
+            parent=self,
+        ):
+            self._updating_streamlink = False
+            self._refresh_update_button()
+            return
+        self.update_streamlink_button.configure(text="更新中...", state="disabled")
+        self._append_log(f"[update] 开始更新 Streamlink: {command_text}")
+
+        def worker():
+            ok, message = run_streamlink_update(
+                plan,
+                on_line=lambda line: self.events.put(
+                    {"type": "log", "line": f"[update] {line}"}
+                ),
+            )
+            self.events.put(
+                {"type": "streamlink_update_done", "ok": ok, "message": message}
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_update_button(self):
+        if self._updating_streamlink:
+            self.update_streamlink_button.configure(text="更新中...", state="disabled")
+            return
+        relay_running = self.controller is not None and self.controller.is_running()
+        preview_running = (
+            self.preview_controller is not None and self.preview_controller.is_running()
+        )
+        label = (
+            f"更新 Streamlink ({self._latest_streamlink_version})"
+            if self._streamlink_has_update and self._latest_streamlink_version
+            else "更新 Streamlink"
+        )
+        self.update_streamlink_button.configure(
+            text=label,
+            state="disabled" if (relay_running or preview_running) else "normal",
+        )
+
     def _refresh_running_state(self):
         running = self.controller is not None and self.controller.is_running()
         self.start_button.configure(state="disabled" if running else "normal")
@@ -1232,6 +1356,7 @@ class RelayApp(tk.Tk):
             state="disabled" if (running or self._listing_streams) else "normal"
         )
         self.stop_button.configure(state="normal" if running else "disabled")
+        self._refresh_update_button()
         if running and self.active_source is not None:
             self.status_var.set(f"running · {self.active_source.name}")
         elif self.status_var.get().startswith("running"):
@@ -1333,8 +1458,14 @@ class RelayApp(tk.Tk):
         elif kind == "env":
             info = event.get("info") or {}
             if info.get("streamlink"):
-                self._append_log(f"环境检测: Streamlink = {info['streamlink']}")
+                version = info.get("streamlink_version")
+                self._streamlink_version = version
+                ver_text = f" (v{version})" if version else ""
+                self._append_log(
+                    f"环境检测: Streamlink = {info['streamlink']}{ver_text}"
+                )
             else:
+                self._streamlink_version = None
                 self._append_log(
                     f"环境检测: {info.get('streamlink_error', '未找到 Streamlink')}"
                 )
@@ -1350,6 +1481,51 @@ class RelayApp(tk.Tk):
                 self._append_log(
                     f"环境检测: {info.get('player_error', '未找到播放器')}"
                 )
+        elif kind == "streamlink_update_check":
+            self._checking_streamlink_update = False
+            result = event.get("result") or {}
+            current = result.get("current") or self._streamlink_version
+            latest = result.get("latest")
+            error = result.get("error")
+            if current:
+                self._streamlink_version = current
+            if latest:
+                self._latest_streamlink_version = latest
+            self._streamlink_has_update = bool(result.get("has_update"))
+            if error:
+                self._append_log(f"Streamlink 更新检查跳过：{error}")
+            elif self._streamlink_has_update and current and latest:
+                self._append_log(
+                    f"Streamlink 发现新版本：{current} → {latest}（可点击“更新 Streamlink”升级）"
+                )
+            elif latest and current:
+                self._append_log(f"Streamlink 版本检查：{current}（已是最新）")
+            elif latest:
+                self._append_log(
+                    f"Streamlink 最新版本：{latest}（本地未检测到，可点击“更新 Streamlink”安装）"
+                )
+            self._refresh_update_button()
+        elif kind == "streamlink_update_plan":
+            plan = event.get("plan")
+            if isinstance(plan, StreamlinkUpdatePlan):
+                self._confirm_streamlink_update(plan)
+            else:
+                self._updating_streamlink = False
+                self._refresh_update_button()
+        elif kind == "streamlink_update_done":
+            self._updating_streamlink = False
+            ok = bool(event.get("ok"))
+            message = event.get("message") or ""
+            if ok:
+                self._streamlink_has_update = False
+                self._append_log(f"[update] {message}")
+                self._refresh_running_state()
+                self._detect_environment()
+                messagebox.showinfo("更新 Streamlink", message, parent=self)
+            else:
+                self._append_log(f"[update error] {message}")
+                self._refresh_running_state()
+                messagebox.showerror("更新 Streamlink", message, parent=self)
         elif kind == "relay_url":
             url = event.get("url")
             self.relay_preview_url = url
@@ -1373,6 +1549,7 @@ class RelayApp(tk.Tk):
             self.preview_wanted = False
             self.preview_status_var.set("预览: 关闭")
             self.preview_button.configure(text="本地预览")
+            self._refresh_update_button()
         elif kind == "streams":
             self._listing_streams = False
             self._refresh_running_state()
