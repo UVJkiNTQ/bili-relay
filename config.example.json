@@ -13,10 +13,11 @@
     "cookie_dir": "cookies"
   },
   "relay": {
-    "hls_live_edge": 2,
+    "hls_live_edge": 3,
     "segment_threads": 4,
     "segment_timeout": 10.0,
     "low_latency": true,
+    "realtime_pacing": true,
     "retry": true,
     "retry_min_delay": 3,
     "retry_max_delay": 30,

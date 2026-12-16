@@ -219,6 +219,7 @@ def build_streamlink_args(
     if proxy:
         args += ["--http-proxy", proxy]
     args += ["--hls-live-edge", str(max(1, config.relay.hls_live_edge))]
+    args += ["--ringbuffer-size", "32M"]
     args += ["--stream-segment-threads", str(max(1, config.relay.segment_threads))]
     args += ["--stream-segment-timeout", str(max(1.0, config.relay.segment_timeout))]
     args += ["--stream-segment-attempts", "3"]

@@ -140,10 +140,13 @@ class RelayController:
         self._audio_timer_started = False
         self._in_output = False
         container, target_label = container_args(self._push_url)
+        pacing_args = ["-re"] if self.config.relay.realtime_pacing else []
         self._emit("log", line="启动上游: " + self._redact(" ".join(streamlink_args)))
         self._emit(
             "log",
-            line="启动推流: ffmpeg -i pipe:0 -c copy "
+            line="启动推流: ffmpeg "
+            + (" ".join(pacing_args) + " " if pacing_args else "")
+            + "-i pipe:0 -c copy "
             + " ".join(container)
             + f" <{target_label}>",
         )
@@ -178,6 +181,7 @@ class RelayController:
                     "-nostats",
                     "-loglevel",
                     "info",
+                    *pacing_args,
                     "-fflags",
                     "nobuffer",
                     "-probesize",

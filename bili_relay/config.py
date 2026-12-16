@@ -209,10 +209,11 @@ class Paths:
 
 @dataclass
 class RelayOptions:
-    hls_live_edge: int = 2
+    hls_live_edge: int = 3
     segment_threads: int = 4
     segment_timeout: float = 10.0
     low_latency: bool = True
+    realtime_pacing: bool = True
     retry: bool = True
     retry_min_delay: int = 3
     retry_max_delay: int = 30

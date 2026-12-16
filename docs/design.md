@@ -30,7 +30,7 @@
   cookie 目录 / 单源指定                 h264 + aac 守卫
 ```
 
-Streamlink 负责插件解析、cookie、HLS/DASH 拉取、Niconico websocket permit；它的 `-O/--stdout` 输出 MPEG-TS 到管道。ffmpeg 从 `pipe:0` 读取，`-c copy` 转封装为 FLV 推到 B 站。
+Streamlink 负责插件解析、cookie、HLS/DASH 拉取、Niconico websocket permit；它的 `-O/--stdout` 输出 MPEG-TS 到管道（`--ringbuffer-size 32M`）。ffmpeg 默认以 `-re` 匀速从 `pipe:0` 读取并 `-c copy` 转封装推到 B 站，确保 `hls_live_edge` 预取的分片真正留在环形缓冲中吸收上游抖动，避免突发吞完缓冲后长时间无数据导致卡顿或 RTMP 空闲断流。
 
 B 站输出协议：
 

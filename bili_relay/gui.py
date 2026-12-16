@@ -226,6 +226,7 @@ class SettingsDialog(tk.Toplevel):
             "allowed_audio": tk.StringVar(value=",".join(config.relay.allowed_audio)),
         }
         self.low_latency = tk.BooleanVar(value=config.relay.low_latency)
+        self.realtime_pacing = tk.BooleanVar(value=config.relay.realtime_pacing)
         self.retry = tk.BooleanVar(value=config.relay.retry)
         self.verbose = tk.BooleanVar(value=config.relay.streamlink_verbose)
         self.auto_player = tk.BooleanVar(value=config.preview.auto_detect_player)
@@ -300,6 +301,12 @@ class SettingsDialog(tk.Toplevel):
             frame,
             text="低延迟模式（hls-segment-stream-data）",
             variable=self.low_latency,
+        ).grid(row=row, column=0, columnspan=3, sticky="w", pady=3)
+        row += 1
+        ttk.Checkbutton(
+            frame,
+            text="匀速推流（ffmpeg -re，保留缓冲防卡顿/防 B 站空闲断流）",
+            variable=self.realtime_pacing,
         ).grid(row=row, column=0, columnspan=3, sticky="w", pady=3)
         row += 1
         ttk.Checkbutton(frame, text="断线自动重试", variable=self.retry).grid(
@@ -395,6 +402,7 @@ class SettingsDialog(tk.Toplevel):
                 if item.strip()
             ]
             config.relay.low_latency = bool(self.low_latency.get())
+            config.relay.realtime_pacing = bool(self.realtime_pacing.get())
             config.relay.retry = bool(self.retry.get())
             config.relay.streamlink_verbose = bool(self.verbose.get())
             config.preview.auto_detect_player = bool(self.auto_player.get())
