@@ -9,6 +9,11 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 APP_NAME = "bili-relay"
+BLACK_SOURCE_URL = "black://1080p"
+
+
+def is_black_url(url: str) -> bool:
+    return url.strip().lower().startswith("black://")
 
 
 def app_root() -> Path:
@@ -41,6 +46,8 @@ def normalize_proxy(proxy: str) -> str:
 
 
 def platform_for_url(url: str) -> str:
+    if is_black_url(url):
+        return "black"
     try:
         host = urlparse(url).netloc.lower()
     except ValueError:
@@ -100,9 +107,18 @@ class Source:
         values = _values(cls, data)
         source = cls(**values)
         source.proxy = normalize_proxy(source.proxy)
-        if source.platform in ("", "auto"):
+        if source.platform in ("", "auto") or is_black_url(source.url):
             source.platform = platform_for_url(source.url)
         return source
+
+
+def default_black_source() -> Source:
+    return Source(
+        name="黑屏流",
+        url=BLACK_SOURCE_URL,
+        platform="black",
+        stream="1080p",
+    )
 
 
 @dataclass

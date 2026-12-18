@@ -166,7 +166,7 @@ Streamlink CLI 原生支持 `--http-cookies-file PATH`，会按 domain/path/secu
 
 ### 5.3 使用边界
 
-- YouTube 会员直播：需要会员账号导出的 cookie。
+- YouTube 会员直播：需要会员账号导出的 cookie。由于 Streamlink YouTube 插件调用 InnerTube 时未附带登录 `SAPISIDHASH` 鉴权头，遇到 `UNPLAYABLE / members-only` 限制时，工具会自动回退调用本机 `yt-dlp`（配合 `node`/`deno`/`bun` JS 运行时）解析出 H.264/AAC 的 HLS `m3u8` 地址，再交由 Streamlink 拉流推给 ffmpeg。
 - YouTube 会员 VOD/回放：Streamlink YouTube 插件不支持，表现为 `UNPLAYABLE` 或空流。需要 yt-dlp 等工具。
 - Niconico 会员直播/timeshift：nicolive 插件支持，cookie 中 `user_session` 是关键。
 - 浏览器导出的 cookie 可能绑定 UA/地区；必要时配合代理使用。
@@ -259,6 +259,7 @@ Streamlink（唯一一路）──TS──> RelayController pump ──> ffmpeg 
 切换黑屏：
 
 - 快速 B 站占位：`BlackFillerController` 用 `-re -stream_loop -1` 循环一个 60 秒、1920x1080 的黑屏 TS 推到 B 站；新 RelayController 发出编码就绪事件后停止占位。占位和正式推流是两条独立 RTMP 连接，仍可能有短暂断流。
+- 可切换黑屏流：支持内置 `black://1080p` 来源（可通过界面「添加黑屏流」一键加入来源列表），直接由 `ffmpeg -re -stream_loop -1` 循环推送同一份 1080p H.264 + AAC 黑屏素材，不依赖 Streamlink/网络/Cookie，可像普通来源一样执行「开始推流」「切换到此源」「本地预览」（切到黑屏流时自动跳过临时占位，避免多余重连）。
 - 本地预览黑屏：切源时用 PlayerController 打开同一个黑屏 TS 文件；新推流编码就绪后切到共享 HTTP 流。
 - 黑屏 TS 由 `black_media.py` 首次使用时用 ffmpeg lavfi 生成并缓存到临时目录。
 - 这两个功能是快速占位，不是常驻输出；跨分辨率/编码切换仍可能花屏或重连。

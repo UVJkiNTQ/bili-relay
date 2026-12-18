@@ -20,6 +20,8 @@ from .config import (
     AppConfig,
     Source,
     config_path,
+    default_black_source,
+    is_black_url,
     load_config_checked,
     normalize_proxy,
     platform_for_url,
@@ -45,6 +47,7 @@ from .streamlink_cli import (
 PLATFORM_LABELS = {
     "youtube": "YouTube",
     "nicovideo": "Niconico",
+    "black": "黑屏",
     "other": "其他",
 }
 
@@ -574,6 +577,9 @@ class RelayApp(tk.Tk):
         ttk.Button(source_files, text="导出来源", command=self._export_sources).pack(
             side="left", padx=6
         )
+        ttk.Button(
+            source_files, text="添加黑屏流", command=self._add_black_source
+        ).pack(side="left")
         self.paned.add(left, weight=3)
 
         right = ttk.Frame(self.paned)
@@ -791,6 +797,14 @@ class RelayApp(tk.Tk):
             return None
         return self.source_rows[index]
 
+    def _cookie_display_text(
+        self, source: Source, scanned: dict | None = None
+    ) -> str:
+        if is_black_url(source.url):
+            return "不需要（本地黑屏流）"
+        info = self._resolve_cookie(source, scanned=scanned)
+        return str(info) if info is not None else "未找到（将不使用 cookie）"
+
     def _on_select_source(self, _event=None, scanned: dict | None = None):
         source = self._selected_source()
         if source is None:
@@ -800,16 +814,20 @@ class RelayApp(tk.Tk):
             return
         self.detail_name.configure(text=source.name)
         self.detail_url.configure(text=source.url)
-        self.stream_var.set(source.stream or "best")
-        info = self._resolve_cookie(source, scanned=scanned)
-        if info is None:
-            self.detail_cookie.configure(text="未找到（将不使用 cookie）")
+        if is_black_url(source.url):
+            self.stream_combo.configure(values=("1080p",))
+            self.stream_var.set(source.stream or "1080p")
         else:
-            self.detail_cookie.configure(text=str(info))
+            self.stream_var.set(source.stream or "best")
+        self.detail_cookie.configure(
+            text=self._cookie_display_text(source, scanned=scanned)
+        )
 
     def _resolve_cookie(
         self, source: Source, scanned: dict | None = None
     ) -> Path | None:
+        if is_black_url(source.url):
+            return None
         if source.cookie_file.strip():
             path = Path(source.cookie_file.strip())
             if path.exists():
@@ -854,9 +872,8 @@ class RelayApp(tk.Tk):
         else:
             source = self._selected_source()
             if source is not None:
-                info = self._resolve_cookie(source, scanned=found)
                 self.detail_cookie.configure(
-                    text=str(info) if info is not None else "未找到（将不使用 cookie）"
+                    text=self._cookie_display_text(source, scanned=found)
                 )
 
     def refresh_cookie_status(self, resync_source: bool = True):
@@ -889,6 +906,26 @@ class RelayApp(tk.Tk):
 
     def _open_settings(self):
         SettingsDialog(self)
+
+    def _add_black_source(self):
+        for existing in self.config.sources:
+            if is_black_url(existing.url):
+                self._refresh_sources(existing.name)
+                self._append_log(f"已选中现有黑屏流：{existing.name}")
+                return
+        source = default_black_source()
+        existing_names = {item.name for item in self.config.sources}
+        name = source.name
+        suffix = 2
+        while name in existing_names:
+            name = f"{source.name} ({suffix})"
+            suffix += 1
+        source.name = name
+        self.config.sources.append(source)
+        self.config.last_source = source.name
+        self.save()
+        self._refresh_sources(source.name)
+        self._append_log(f"已添加黑屏流：{source.name}（{source.url}）")
 
     def _add_source(self):
         directory = self.config.cookie_dir(self.portable)
@@ -1005,6 +1042,11 @@ class RelayApp(tk.Tk):
             return
         source = self._selected_source()
         if source is None:
+            return
+        if is_black_url(source.url):
+            self.stream_combo.configure(values=("1080p",))
+            self.stream_var.set("1080p")
+            self._append_log(f"{source.name}: 1080p（本地黑屏流，无需远程获取）")
             return
         cookie_path = self._resolve_cookie(source)
         self._listing_streams = True
@@ -1258,10 +1300,15 @@ class RelayApp(tk.Tk):
             parent=self,
         ):
             return
+        target_is_black = is_black_url(source.url)
         self.switch_black_preview = (
-            self.preview_wanted and self.config.preview.black_on_switch
+            self.preview_wanted
+            and self.config.preview.black_on_switch
+            and not target_is_black
         )
-        self.switch_black_placeholder = self.config.relay.black_placeholder
+        self.switch_black_placeholder = (
+            self.config.relay.black_placeholder and not target_is_black
+        )
         self.pending_switch = source
         self._append_log(f"准备切换到 {source.name}，等待当前推流退出...")
         self._stop_preview()

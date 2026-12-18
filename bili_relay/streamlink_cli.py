@@ -9,18 +9,33 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import AppConfig, normalize_proxy
+from .config import AppConfig, normalize_proxy, platform_for_url
 from .process import popen_kwargs, redact_secrets, terminate
 
 PYPI_STREAMLINK_URL = "https://pypi.org/pypi/streamlink/json"
 STREAMLINK_RELEASES_URL = "https://github.com/streamlink/streamlink/releases/latest"
 VERSION_PATTERN = re.compile(r"\b(\d+(?:\.\d+)+)\b")
+HEIGHT_STREAM_PATTERN = re.compile(r"^(\d{3,4})p", re.IGNORECASE)
+EXPIRE_SEGMENT_PATTERN = re.compile(r"(?:/expire/|[?&]expire=)(\d{9,12})")
+YOUTUBE_AUTH_ERROR_MARKERS = (
+    "members-only",
+    "join this channel",
+    "login_required",
+    "sign in to confirm",
+    "unplayable:",
+)
+_YTDLP_CACHE_LOCK = threading.Lock()
+_YTDLP_HLS_CACHE: dict[tuple[str, str, str, str, bool], tuple[str, float]] = {}
+_YTDLP_REQUIRED_URLS: set[str] = set()
+_YTDLP_MAX_CACHE_TTL = 1800.0
+_YTDLP_DEFAULT_CACHE_TTL = 600.0
 
 OBS_BUNDLED_PYTHON = Path(
     r"C:\ProgramData\obs-studio\plugins\obs-streamlink\data\Python312\python.exe"
@@ -88,9 +103,27 @@ def _python_has_pip(command: tuple[str, ...]) -> bool:
     return result.returncode == 0
 
 
+@functools.lru_cache(maxsize=16)
+def _python_has_ytdlp(command: tuple[str, ...]) -> bool:
+    if not command:
+        return False
+    try:
+        result = subprocess.run(
+            [*command, "-c", "import yt_dlp"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            **popen_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def clear_streamlink_cache() -> None:
     _python_has_streamlink.cache_clear()
     _python_has_pip.cache_clear()
+    _python_has_ytdlp.cache_clear()
 
 
 def _python_candidates(config: AppConfig) -> list[list[str]]:
@@ -211,14 +244,18 @@ def build_streamlink_args(
     stream: str,
     cookie_file: Path | None,
     proxy: str = "",
+    *,
+    live_restart: bool = False,
 ) -> list[str]:
-    args = resolve_streamlink(config)
+    args = list(resolve_streamlink(config))
     log_level = "debug" if config.relay.streamlink_verbose else "info"
     args += ["--loglevel", log_level]
     proxy = normalize_proxy(proxy)
     if proxy:
         args += ["--http-proxy", proxy]
     args += ["--hls-live-edge", str(max(1, config.relay.hls_live_edge))]
+    if live_restart:
+        args += ["--hls-live-restart"]
     args += ["--ringbuffer-size", "32M"]
     args += ["--stream-segment-threads", str(max(1, config.relay.segment_threads))]
     args += ["--stream-segment-timeout", str(max(1.0, config.relay.segment_timeout))]
@@ -234,6 +271,207 @@ def build_streamlink_args(
         args += ["--http-cookies-file", str(cookie_file)]
     args += ["-O", url, stream or "best"]
     return args
+
+
+def is_youtube_auth_error(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in YOUTUBE_AUTH_ERROR_MARKERS)
+
+
+def resolve_ytdlp(config: AppConfig) -> list[str]:
+    executable = shutil.which("yt-dlp")
+    if executable:
+        return [executable]
+    for command in _python_candidates(config):
+        if _python_has_ytdlp(tuple(command)):
+            return [*command, "-m", "yt_dlp"]
+    raise ToolError(
+        "YouTube 会员/登录限制流需要 yt-dlp 辅助解析，但未找到 yt-dlp。"
+        "请安装 yt-dlp 并加入 PATH。"
+    )
+
+
+def detect_js_runtime() -> str | None:
+    for runtime in ("deno", "node", "bun"):
+        if shutil.which(runtime):
+            return runtime
+    return None
+
+
+def _ytdlp_format_selector(stream: str) -> str:
+    label = (stream or "best").strip().lower()
+    if label == "worst":
+        return "worst[protocol*=m3u8][vcodec^=avc1]/worst[protocol*=m3u8]/worst"
+    match = HEIGHT_STREAM_PATTERN.match(label)
+    if match:
+        height = match.group(1)
+        return (
+            f"best[height<={height}][protocol*=m3u8][vcodec^=avc1]/"
+            f"best[height<={height}][protocol*=m3u8]/"
+            "best[protocol*=m3u8][vcodec^=avc1]/best[protocol*=m3u8]/best"
+        )
+    return "best[protocol*=m3u8][vcodec^=avc1]/best[protocol*=m3u8]/best"
+
+
+def _build_ytdlp_base_args(
+    config: AppConfig,
+    cookie_file: Path | None = None,
+    proxy: str = "",
+) -> list[str]:
+    args = list(resolve_ytdlp(config))
+    args += ["--no-playlist", "--no-warnings"]
+    if cookie_file is not None:
+        args += ["--cookies", str(cookie_file)]
+    proxy = normalize_proxy(proxy)
+    if proxy:
+        args += ["--proxy", proxy]
+    runtime = detect_js_runtime()
+    if runtime:
+        args += ["--js-runtimes", runtime, "--remote-components", "ejs:github"]
+    return args
+
+
+def mark_ytdlp_required(url: str) -> None:
+    key = url.strip()
+    if not key:
+        return
+    with _YTDLP_CACHE_LOCK:
+        _YTDLP_REQUIRED_URLS.add(key)
+
+
+def is_ytdlp_required(url: str) -> bool:
+    key = url.strip()
+    if not key:
+        return False
+    with _YTDLP_CACHE_LOCK:
+        return key in _YTDLP_REQUIRED_URLS
+
+
+def invalidate_ytdlp_hls_cache(url: str | None = None) -> None:
+    with _YTDLP_CACHE_LOCK:
+        if url is None:
+            _YTDLP_HLS_CACHE.clear()
+            return
+        key_url = url.strip()
+        for cache_key in [k for k in _YTDLP_HLS_CACHE if k[0] == key_url]:
+            _YTDLP_HLS_CACHE.pop(cache_key, None)
+
+
+def _hls_cache_expiry(hls_url: str, now: float) -> float:
+    match = EXPIRE_SEGMENT_PATTERN.search(hls_url)
+    if match:
+        try:
+            expire_ts = float(int(match.group(1)))
+            if expire_ts > now + 180.0:
+                return min(now + _YTDLP_MAX_CACHE_TTL, expire_ts - 120.0)
+        except ValueError:
+            pass
+    return now + _YTDLP_DEFAULT_CACHE_TTL
+
+
+def resolve_youtube_hls_via_ytdlp(
+    config: AppConfig,
+    url: str,
+    stream: str = "best",
+    cookie_file: Path | None = None,
+    proxy: str = "",
+    timeout: float = 60.0,
+    *,
+    live_from_start: bool = False,
+    use_cache: bool = True,
+) -> str:
+    norm_url = url.strip()
+    norm_stream = (stream or "best").strip()
+    norm_cookie = str(cookie_file) if cookie_file is not None else ""
+    norm_proxy = normalize_proxy(proxy)
+    cache_key = (norm_url, norm_stream, norm_cookie, norm_proxy, bool(live_from_start))
+    now = time.time()
+    if use_cache:
+        with _YTDLP_CACHE_LOCK:
+            cached = _YTDLP_HLS_CACHE.get(cache_key)
+            if cached is not None and cached[1] > now:
+                return cached[0]
+            if cached is not None:
+                _YTDLP_HLS_CACHE.pop(cache_key, None)
+    args = _build_ytdlp_base_args(config, cookie_file, proxy)
+    if live_from_start:
+        args += ["--live-from-start"]
+    args += ["-f", _ytdlp_format_selector(stream), "-g", url]
+    try:
+        result = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            **popen_kwargs(),
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ToolError("yt-dlp 解析 YouTube 会员流超时") from error
+    except OSError as error:
+        raise ToolError(f"启动 yt-dlp 失败：{error}") from error
+    if result.returncode != 0:
+        message = (result.stderr or result.stdout or "yt-dlp 执行失败").strip()
+        raise ToolError(f"yt-dlp 解析失败：{redact_secrets(message)[-600:]}")
+    for line in result.stdout.splitlines():
+        candidate = line.strip()
+        if candidate.startswith(("http://", "https://")):
+            with _YTDLP_CACHE_LOCK:
+                if len(_YTDLP_HLS_CACHE) >= 32:
+                    _YTDLP_HLS_CACHE.clear()
+                _YTDLP_HLS_CACHE[cache_key] = (
+                    candidate,
+                    _hls_cache_expiry(candidate, time.time()),
+                )
+            return candidate
+    raise ToolError("yt-dlp 未返回可用的 HLS 流地址")
+
+
+def list_youtube_streams_via_ytdlp(
+    config: AppConfig,
+    url: str,
+    cookie_file: Path | None = None,
+    proxy: str = "",
+    timeout: float = 60.0,
+) -> list[str]:
+    args = _build_ytdlp_base_args(config, cookie_file, proxy)
+    args += ["-J", url]
+    try:
+        result = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            **popen_kwargs(),
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ToolError("yt-dlp 获取流列表超时") from error
+    except OSError as error:
+        raise ToolError(f"启动 yt-dlp 失败：{error}") from error
+    if result.returncode != 0:
+        message = (result.stderr or result.stdout or "yt-dlp 执行失败").strip()
+        raise ToolError(f"yt-dlp 获取流列表失败：{redact_secrets(message)[-600:]}")
+    try:
+        data = json.loads(result.stdout)
+    except ValueError as error:
+        raise ToolError("yt-dlp 返回的不是有效 JSON") from error
+    heights: set[int] = set()
+    for fmt in data.get("formats") or []:
+        if not isinstance(fmt, dict):
+            continue
+        protocol = str(fmt.get("protocol") or "").lower()
+        vcodec = str(fmt.get("vcodec") or "").lower()
+        height = fmt.get("height")
+        if "m3u8" in protocol and isinstance(height, int) and height > 0:
+            if not vcodec or vcodec.startswith("avc1") or vcodec == "none":
+                heights.add(height)
+    names = [f"{height}p" for height in sorted(heights)]
+    if names:
+        names.append("best")
+    return names
 
 
 def list_streams(
@@ -267,6 +505,10 @@ def list_streams(
         raise ToolError(str(error)) from error
     if result.returncode != 0:
         message = (result.stderr or result.stdout or "streamlink 执行失败").strip()
+        if platform_for_url(url) == "youtube" and is_youtube_auth_error(message):
+            return list_youtube_streams_via_ytdlp(
+                config, url, cookie_file=cookie_file, proxy=proxy
+            )
         raise ToolError(message[-800:])
     try:
         data = json.loads(result.stdout)
@@ -274,6 +516,12 @@ def list_streams(
         raise ToolError("Streamlink 返回的不是有效 JSON") from error
     streams = data.get("streams")
     if not isinstance(streams, dict):
+        if platform_for_url(url) == "youtube" and is_youtube_auth_error(
+            str(data.get("error") or "")
+        ):
+            return list_youtube_streams_via_ytdlp(
+                config, url, cookie_file=cookie_file, proxy=proxy
+            )
         return []
     return sorted(streams.keys())
 

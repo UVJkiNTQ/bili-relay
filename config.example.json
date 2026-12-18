@@ -51,6 +51,14 @@
       "stream": "best",
       "cookie_file": "",
       "proxy": ""
+    },
+    {
+      "name": "黑屏流",
+      "url": "black://1080p",
+      "platform": "black",
+      "stream": "1080p",
+      "cookie_file": "",
+      "proxy": ""
     }
   ],
   "last_source": "YouTube Live"
